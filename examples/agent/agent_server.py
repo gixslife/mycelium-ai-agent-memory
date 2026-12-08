@@ -62,6 +62,8 @@ def _extract_memory_tag(raw_reply: str) -> tuple[str, str]:
     ).strip()
     if mem_fact.upper() == "NONE":
         return clean_reply, ""
+    if not clean_reply:
+        clean_reply = f"Noted: {mem_fact}"
     return clean_reply, mem_fact
 
 HTML_PAGE = """<!DOCTYPE html>

@@ -1,0 +1,13 @@
+services:
+  mycelium-memory:
+    build: .
+    container_name: mycelium-ai-agent-memory
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/data
+    environment:
+      MYCELIUM_HOST: "0.0.0.0"
+      MYCELIUM_PORT: "8765"
+      MYCELIUM_DB_PATH: "/data/agent_memory.db"

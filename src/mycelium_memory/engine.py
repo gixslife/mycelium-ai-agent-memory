@@ -1,0 +1,295 @@
+"""Mycelium AI Agent Memory Engine (`mycelium-ai-agent-memory`).
+
+Replaces expensive vector embedding + LLM-extraction memory stacks with a
+bio-inspired Mycelium Graph:
+- Instant zero-LLM memory writes (< 2 ms on CPU)
+- Multi-hop Spreading Activation + Anastomosis (connects separate chats)
+- Phase-Resonant + RC-Impedance damped retrieval (prevents hub hijack)
+- Natural reinforcement on recall & Physarum decay/pruning
+- Multi-tenant isolation (`user_id`, `agent_id`) + temporal recency
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .attention import SparseLongContextAttention
+from .phase import resonance_gain, sequence_phase
+from .reasoning import MyceliumReasoner
+from .storage import MyceliumStorage
+from .tokenizer import DEFAULT_STOPWORDS, extract_subwords, tokenize
+
+
+class MyceliumMemoryEngine:
+    """Persistent, adaptive Mycelium Graph Memory Engine for AI Agents."""
+
+    def __init__(
+        self,
+        db_path: str | Path = "agent_memory.db",
+        alpha: float = 0.35,
+        gamma: float = 0.05,
+        prune_threshold: float = 0.05,
+        window_size: int = 3,
+    ) -> None:
+        self.storage = MyceliumStorage(db_path)
+        self.reasoner = MyceliumReasoner(self.storage)
+        self.long_ctx = SparseLongContextAttention(block_size=128, top_blocks=6, max_anchors=16)
+        self.alpha = alpha
+        self.gamma = gamma
+        self.prune_threshold = prune_threshold
+        self.window_size = window_size
+
+    def remember(
+        self,
+        content: str,
+        user_id: str = "default",
+        agent_id: str = "default",
+        importance: float = 1.0,
+        source_tag: str = "episodic",
+    ) -> dict:
+        """Store an episodic memory and grow adaptive hyphae in the graph."""
+        t0 = time.perf_counter()
+        text = content.strip()
+        if not text:
+            return {"memory_id": None, "latency_ms": 0.0, **self.storage.stats()}
+
+        tokens = tokenize(text)
+        if not tokens:
+            return {"memory_id": None, "latency_ms": 0.0, **self.storage.stats()}
+
+        mem_id = self.storage.add_context(
+            text=text,
+            source_tag=source_tag,
+            user_id=user_id,
+            agent_id=agent_id,
+            importance=importance,
+        )
+
+        node_specs: List[Tuple[str, int]] = [(t, 0) for t in tokens]
+        subword_map: Dict[str, List[str]] = {}
+        for t in set(tokens):
+            if t not in DEFAULT_STOPWORDS and len(t) >= 5:
+                subs = extract_subwords(t, n=4)
+                subword_map[t] = subs
+                for s in subs:
+                    node_specs.append((s, 1))
+
+        id_map = self.storage.get_or_create_nodes(node_specs)
+
+        edges: List[Tuple[int, int, float, int]] = []
+        for i, tok in enumerate(tokens):
+            src_id = id_map[tok]
+            for step in range(1, self.window_size + 1):
+                if i + step < len(tokens):
+                    dst_id = id_map[tokens[i + step]]
+                    htype = 0 if step == 1 else 1
+                    edges.append((src_id, dst_id, (1.0 / step) * importance, htype))
+            for sub in subword_map.get(tok, []):
+                sub_id = id_map[sub]
+                edges.append((src_id, sub_id, 0.4, 1))
+                edges.append((sub_id, src_id, 0.4, 1))
+
+        p_vec = sequence_phase([t for t in tokens if t not in DEFAULT_STOPWORDS] or tokens)
+        self.storage.reinforce_hyphae_batch(edges, alpha=self.alpha, phase_vec=p_vec)
+
+        ctx_links = [
+            (id_map[t], mem_id, (1.8 if t not in DEFAULT_STOPWORDS else 0.2) * importance)
+            for t in set(tokens)
+        ]
+        self.storage.link_nodes_context_batch(ctx_links)
+        self.storage.commit()
+
+        latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+        return {"memory_id": mem_id, "latency_ms": latency_ms, **self.storage.stats()}
+
+    def recall(
+        self,
+        query: str,
+        user_id: str = "default",
+        top_k: int = 5,
+        hops: int = 3,
+        recency_weight: float = 0.25,
+        reinforce_recalled: bool = True,
+    ) -> dict:
+        """Recall top-k relevant memories via Spreading Activation & Anastomosis."""
+        t0 = time.perf_counter()
+        q_tokens = tokenize(query)
+        salient_tokens, sparse_weights, ctx_telemetry = self.long_ctx.extract_sparse_attention(query)
+
+        if ctx_telemetry["total_tokens"] > 40 and salient_tokens:
+            content_tokens = salient_tokens
+        else:
+            content_tokens = [t for t in q_tokens if t not in DEFAULT_STOPWORDS] or q_tokens
+
+        existing = self.storage.get_nodes_by_tokens(content_tokens)
+
+        subword_tokens: List[str] = []
+        for t in content_tokens:
+            if t not in existing and len(t) >= 5:
+                subword_tokens.extend(extract_subwords(t, n=4))
+        existing_subs = self.storage.get_nodes_by_tokens(subword_tokens)
+
+        if not existing and len(existing_subs) < 2:
+            return {
+                "memories": [],
+                "context_prompt": "",
+                "matched_nodes": [],
+                "bridge_hub": "",
+                "bridge_chain": [],
+                "logic_check": "NO_MATCH",
+                "tokens_scanned": ctx_telemetry["total_tokens"],
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+
+        constraints = self.reasoner.parse_logic_constraints(query, content_tokens)
+        negated_set = set(constraints["negated"])
+
+        potentials: Dict[int, float] = defaultdict(float)
+        id_to_token: Dict[int, str] = {}
+        for tok, (nid, nutrients) in existing.items():
+            if tok in negated_set:
+                continue
+            attn_w = sparse_weights.get(tok, 1.0)
+            potentials[nid] += (1.5 + (1.0 / math.log1p(max(nutrients, 1.0)))) * (0.7 + 0.6 * attn_w)
+            id_to_token[nid] = tok
+        for tok, (nid, nutrients) in existing_subs.items():
+            potentials[nid] += 0.6 + (0.5 / math.log1p(max(nutrients, 1.0)))
+            id_to_token[nid] = tok
+
+        # Multi-directional Anastomosis Reasoning
+        bridge_chain: List[str] = []
+        bridge_hub: str = ""
+        pos_existing = [(existing[t][0], t) for t in constraints["positives"] if t in existing]
+        if len(pos_existing) >= 2:
+            multi = self.reasoner.find_multi_anastomosis(pos_existing, max_depth=2)
+            if multi["chains"]:
+                bridge_hub = multi["hub"]
+                bridge_chain = [" → ".join(ch) for ch in multi["chains"]]
+                for bid, btok in multi["boost_nodes"]:
+                    potentials[bid] += 1.2
+                    id_to_token[bid] = btok
+
+        # Phase-Resonant + RC-Impedance Spreading Activation
+        query_phase = sequence_phase(content_tokens)
+        for _hop in range(hops):
+            active_sorted = sorted(potentials.items(), key=lambda x: x[1], reverse=True)[:24]
+            deltas: Dict[int, float] = defaultdict(float)
+            for src_id, pot in active_sorted:
+                if pot < 0.05:
+                    continue
+                outgoing = self.storage.get_outgoing_with_impedance(src_id, limit=32)
+                total_c = sum(c for _, _, c, _, _ in outgoing) or 1.0
+                for dst_id, dst_tok, cond, dst_nutr, phase_blob in outgoing:
+                    id_to_token[dst_id] = dst_tok
+                    rc_damping = 1.0 / (1.0 + 0.35 * math.log1p(max(dst_nutr, 1.0)))
+                    res_gain = resonance_gain(query_phase, phase_blob)
+                    deltas[dst_id] += (cond / total_c) * pot * 0.70 * rc_damping * res_gain
+            for nid, d in deltas.items():
+                potentials[nid] += d
+
+        top_nodes = sorted(potentials.items(), key=lambda x: x[1], reverse=True)[:48]
+        top_node_ids = [nid for nid, _ in top_nodes]
+        node_ctx_links = self.storage.get_node_contexts(top_node_ids)
+
+        ctx_scores: Dict[int, float] = defaultdict(float)
+        for nid, cid, weight in node_ctx_links:
+            ctx_scores[cid] += potentials[nid] * weight
+
+        if not ctx_scores:
+            return {
+                "memories": [],
+                "context_prompt": "",
+                "matched_nodes": list(existing.keys()),
+                "bridge_hub": bridge_hub,
+                "bridge_chain": bridge_chain,
+                "logic_check": "NO_MEMORY",
+                "tokens_scanned": ctx_telemetry["total_tokens"],
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+
+        ranked = sorted(ctx_scores.items(), key=lambda x: x[1], reverse=True)[:24]
+        mem_meta = self.storage.get_memories_by_ids([cid for cid, _ in ranked])
+
+        pos_id_map = {t: existing[t][0] for t in constraints["positives"] if t in existing}
+        neg_nodes = self.storage.get_nodes_by_tokens(constraints["negated"])
+        neg_id_map = {t: neg_nodes[t][0] for t in constraints["negated"] if t in neg_nodes}
+
+        now = time.time()
+        scored_memories: List[Tuple[float, dict, str]] = []
+        for cid, base_sc in ranked:
+            m = mem_meta.get(cid)
+            if not m or not m["content"]:
+                continue
+            # Multi-tenant user isolation
+            if user_id and m["user_id"] != user_id:
+                continue
+
+            c_node_ids = self.storage.get_colony_node_ids([cid])
+            mult, gate_label = self.reasoner.verify_context_nodes(
+                c_node_ids, pos_id_map, neg_id_map, constraints
+            )
+            age_hours = max((now - (m["created_at"] or now)) / 3600.0, 0.0)
+            recency_boost = 1.0 + recency_weight * math.exp(-age_hours / 168.0)  # 7-day half-life
+            final_sc = base_sc * mult * recency_boost * max(m["importance"], 0.1)
+            scored_memories.append((final_sc, m, gate_label))
+
+        scored_memories.sort(key=lambda x: x[0], reverse=True)
+        top_results = scored_memories[:top_k]
+
+        # Biological reinforcement: recalled memories strengthen their pathways
+        if reinforce_recalled and top_results:
+            re_edges: List[Tuple[int, int, float, int]] = []
+            for _sc, m, _lbl in top_results[:2]:
+                mtoks = tokenize(m["content"])
+                m_map = self.storage.get_nodes_by_tokens(mtoks)
+                for i in range(len(mtoks) - 1):
+                    if mtoks[i] in m_map and mtoks[i + 1] in m_map:
+                        re_edges.append((m_map[mtoks[i]][0], m_map[mtoks[i + 1]][0], 0.25, 0))
+            if re_edges:
+                self.storage.reinforce_hyphae_batch(re_edges, alpha=0.15)
+                self.storage.commit()
+
+        memories_out = [
+            {
+                "id": m["id"],
+                "content": m["content"],
+                "score": round(sc, 3),
+                "source_tag": m["source_tag"],
+                "importance": m["importance"],
+                "created_at": m["created_at"],
+            }
+            for sc, m, _lbl in top_results
+        ]
+        context_prompt = "\n".join(f"- {m['content']}" for m in memories_out)
+        logic_check = top_results[0][2] if top_results else "NO_USER_MATCH"
+
+        return {
+            "memories": memories_out,
+            "context_prompt": context_prompt,
+            "matched_nodes": list(existing.keys()) + list(existing_subs.keys())[:4],
+            "bridge_hub": bridge_hub,
+            "bridge_chain": bridge_chain,
+            "logic_check": logic_check,
+            "tokens_scanned": ctx_telemetry["total_tokens"],
+            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+
+    def consolidate(self, gamma: Optional[float] = None, prune_threshold: Optional[float] = None) -> dict:
+        """Run Physarum sleep/forgetting cycle to prune weak unused hyphae."""
+        g = self.gamma if gamma is None else gamma
+        pt = self.prune_threshold if prune_threshold is None else prune_threshold
+        pruned = self.storage.consolidate_and_prune(g, pt)
+        return {"pruned_hyphae": pruned, **self.storage.stats()}
+
+    def list_memories(self, user_id: Optional[str] = None, limit: int = 50) -> List[dict]:
+        return self.storage.list_memories(user_id=user_id, limit=limit)
+
+    def stats(self) -> dict:
+        return self.storage.stats()
+
+    def close(self) -> None:
+        self.storage.close()

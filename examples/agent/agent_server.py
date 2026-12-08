@@ -120,7 +120,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="controls">
       <input id="user-id" type="text" value="alice" style="width: 110px;" title="User ID" placeholder="user_id" />
       <input id="llm-model" type="text" value="__DEFAULT_MODEL__" style="width: 185px;" title="LLM Model" placeholder="model" />
-      <input id="llm-key" type="password" value="" style="width: 170px;" title="Optional API Key" placeholder="API Key (optional)" />
+      <input id="llm-key" type="password" value="" style="width: 195px;" title="Optional API Key override" placeholder="__KEY_PLACEHOLDER__" />
     </div>
   </header>
 
@@ -175,10 +175,11 @@ HTML_PAGE = """<!DOCTYPE html>
         const d = await res.json();
         const memCount = (d.recalled_memories || []).length;
         const hub = d.bridge_hub ? ` | Hub: ${esc(d.bridge_hub)}` : '';
+        const remId = d.remembered_id ? `#${d.remembered_id}` : '';
         const trace = `
-          <details class="mem-trace">
-            <summary>Mycelium Memory: ${memCount} recalled (${d.recall_ms} ms)${hub} &bull; Mode: ${esc(d.llm_mode)}</summary>
-            <div class="mem-pre">${esc(d.context_prompt || 'No prior memories recalled yet.')}</div>
+          <details class="mem-trace" open>
+            <summary>Mycelium Trace &bull; Recalled: ${memCount} (${d.recall_ms} ms)${hub} &bull; Remembered: ${remId} (${d.remember_ms} ms) &bull; ${esc(d.llm_mode)}</summary>
+            <div class="mem-pre"><strong>[RECALL]</strong>\n${esc(d.context_prompt || '(No prior memories recalled)')}\n\n<strong>[REMEMBER ${remId}]</strong>\n${esc(d.remembered_content || '')}</div>
           </details>
         `;
         append('bot', `${esc(d.reply)}${trace}`);
@@ -264,7 +265,12 @@ class AgentHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path in ("/", "/index.html"):
-            page = HTML_PAGE.replace("__DEFAULT_MODEL__", DEFAULT_LLM_MODEL).encode("utf-8")
+            key_hint = "Loaded from .env (override optional)" if DEFAULT_LLM_KEY else "API Key (optional)"
+            page = (
+                HTML_PAGE.replace("__DEFAULT_MODEL__", DEFAULT_LLM_MODEL)
+                .replace("__KEY_PLACEHOLDER__", key_hint)
+                .encode("utf-8")
+            )
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(page)))
@@ -297,11 +303,13 @@ class AgentHandler(BaseHTTPRequestHandler):
         # 2. Generate reply with LLM (grounded by recalled context)
         reply, llm_mode = call_llm(user_msg, context_prompt, api_key=api_key, model=model)
 
-        # 3. Remember the user's message into Mycelium Memory (background-safe)
-        _post_json(
+        # 3. Remember the user's message into Mycelium Memory
+        t1 = time.perf_counter()
+        remember_res = _post_json(
             f"{MYCELIUM_API_URL}/api/memory/remember",
             {"content": user_msg, "user_id": user_id, "source_tag": "agent_chat"},
         )
+        remember_ms = round((time.perf_counter() - t1) * 1000, 2)
 
         self._send_json(
             {
@@ -311,6 +319,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "recalled_memories": recall_res.get("memories", []),
                 "context_prompt": context_prompt,
                 "bridge_hub": recall_res.get("bridge_hub", ""),
+                "remembered_id": remember_res.get("memory_id"),
+                "remembered_content": user_msg,
+                "remember_ms": remember_ms,
             }
         )
 

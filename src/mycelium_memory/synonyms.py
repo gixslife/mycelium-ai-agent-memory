@@ -46,6 +46,14 @@ class SemanticBridge:
         for t in clean:
             self._map[t].update(clean - {t})
 
+    def add_pairs(self, pairs: Iterable[tuple[str, str]]) -> None:
+        """Load persisted bidirectional synonym pairs into the in-memory bridge."""
+        for a, b in pairs:
+            ca, cb = a.lower().strip(), b.lower().strip()
+            if ca and cb and ca != cb:
+                self._map[ca].add(cb)
+                self._map[cb].add(ca)
+
     def expand(self, tokens: List[str], max_per_token: int = 5) -> List[str]:
         """Return unique synonym/category bridge tokens for the given query tokens."""
         seen: Set[str] = set(tokens)

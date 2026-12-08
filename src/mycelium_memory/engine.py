@@ -54,14 +54,18 @@ class MyceliumMemoryEngine:
         self.reasoner = MyceliumReasoner(self.storage)
         self.long_ctx = SparseLongContextAttention(block_size=128, top_blocks=6, max_anchors=16)
         self.synonyms = SemanticBridge()
+        self.synonyms.add_pairs(self.storage.load_synonym_edges())
         self.alpha = alpha
         self.gamma = gamma
         self.prune_threshold = prune_threshold
         self.window_size = window_size
 
-    def add_synonym_group(self, terms: List[str]) -> None:
+    def add_synonym_group(self, terms: List[str], persist: bool = True) -> None:
         """Register a custom synonym/hypernym group for zero-LLM semantic bridging."""
         self.synonyms.add_group(terms)
+        if persist:
+            self.storage.save_synonym_group(terms)
+            self.storage.commit()
 
     def _invalidate_superseded_memories(
         self,
@@ -125,6 +129,7 @@ class MyceliumMemoryEngine:
         agent_id: str = "default",
         importance: float = 1.0,
         source_tag: str = "episodic",
+        synonyms: Optional[List[str]] = None,
     ) -> dict:
         """Store an episodic memory and grow adaptive hyphae in the graph."""
         t0 = time.perf_counter()
@@ -176,6 +181,10 @@ class MyceliumMemoryEngine:
             for t in set(tokens)
         ]
         self.storage.link_nodes_context_batch(ctx_links)
+        clean_syns = [t.lower().strip() for t in (synonyms or []) if t and t.strip()]
+        if len(clean_syns) >= 2:
+            self.synonyms.add_group(clean_syns)
+            self.storage.save_synonym_group(clean_syns)
         superseded_ids = self._invalidate_superseded_memories(
             mem_id=mem_id,
             tokens=tokens,
@@ -188,6 +197,7 @@ class MyceliumMemoryEngine:
         return {
             "memory_id": mem_id,
             "superseded_ids": superseded_ids,
+            "synonyms_added": len(clean_syns) if len(clean_syns) >= 2 else 0,
             "latency_ms": latency_ms,
             **self.storage.stats(),
         }

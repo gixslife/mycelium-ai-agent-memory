@@ -51,20 +51,31 @@ SESSION_HISTORY: dict[str, list[dict[str, str]]] = {}
 HISTORY_LOCK = threading.Lock()
 
 
-def _extract_memory_tag(raw_reply: str) -> tuple[str, str]:
-    """Extract optional <memory>...</memory> fact from LLM reply (language-agnostic)."""
-    m = re.search(r"<memory>(.*?)</memory>", raw_reply, flags=re.DOTALL | re.IGNORECASE)
+def _extract_memory_tag(raw_reply: str) -> tuple[str, str, list[str]]:
+    """Extract optional <memory>...</memory> and <synonyms>...</synonyms> from LLM reply."""
+    syn_match = re.search(r"<synonyms>(.*?)</synonyms>", raw_reply, flags=re.DOTALL | re.IGNORECASE)
+    synonyms: list[str] = []
+    if syn_match:
+        raw_syn = syn_match.group(1).strip()
+        if raw_syn.upper() != "NONE":
+            synonyms = [s.strip().lower() for s in re.split(r"[,;\n]+", raw_syn) if s.strip()]
+
+    cleaned = re.sub(
+        r"\s*<synonyms>.*?</synonyms>\s*", "", raw_reply, flags=re.DOTALL | re.IGNORECASE
+    ).strip()
+
+    m = re.search(r"<memory>(.*?)</memory>", cleaned, flags=re.DOTALL | re.IGNORECASE)
     if not m:
-        return raw_reply.strip(), ""
+        return cleaned, "", []
     mem_fact = m.group(1).strip()
     clean_reply = re.sub(
-        r"\s*<memory>.*?</memory>\s*", "", raw_reply, flags=re.DOTALL | re.IGNORECASE
+        r"\s*<memory>.*?</memory>\s*", "", cleaned, flags=re.DOTALL | re.IGNORECASE
     ).strip()
     if mem_fact.upper() == "NONE":
-        return clean_reply, ""
+        return clean_reply, "", []
     if not clean_reply:
         clean_reply = f"Noted: {mem_fact}"
-    return clean_reply, mem_fact
+    return clean_reply, mem_fact, synonyms
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -236,8 +247,8 @@ def call_llm(
     history: list[dict[str, str]],
     api_key: str,
     model: str,
-) -> tuple[str, str, str]:
-    """Call OpenAI-compatible LLM and return (clean_reply, extracted_memory, mode)."""
+) -> tuple[str, str, list[str], str]:
+    """Call OpenAI-compatible LLM and return (clean_reply, extracted_memory, synonyms, mode)."""
     key = api_key or DEFAULT_LLM_KEY
     if not key:
         mem_fact = "" if user_message.strip().endswith("?") else user_message.strip()
@@ -247,12 +258,14 @@ def call_llm(
                 f"{context_prompt}\n\n"
                 "(Set an API key in .env or the top bar for full LLM generation.)",
                 mem_fact,
+                [],
                 "local-memory-fallback",
             )
         return (
             "Got it! I have stored that in Mycelium Memory. "
             "(Set an API key in .env or the top bar for full LLM generation.)",
             mem_fact,
+            [],
             "local-memory-fallback",
         )
 
@@ -264,6 +277,9 @@ def call_llm(
         "At the very end of your response, ALWAYS append <memory>...</memory>.\n"
         "- If the user stated a new personal fact, preference, project detail, or choice (e.g., choosing option 2 from earlier options), "
         "write ONE concise, self-contained factual sentence inside <memory>...</memory> in the user's language.\n"
+        "- Whenever <memory> is NOT NONE, also append <synonyms>word1, word2, ...</synonyms> with 4-8 single-word synonyms, "
+        "category/hypernym words, or cross-lingual equivalents (ID/EN) for the key subject(s) in <memory> "
+        "(e.g., <synonyms>kucing, persia, hewan, peliharaan, pet, cat, berbulu</synonyms>).\n"
         "- If the message is just a greeting, general knowledge question, or recall query with no new user fact, write <memory>NONE</memory>.\n\n"
         f"Recalled Memories:\n{context_prompt or '(none yet)'}"
     )
@@ -283,8 +299,8 @@ def call_llm(
         timeout=30,
     )
     raw_reply = data["choices"][0]["message"]["content"].strip()
-    clean_reply, mem_fact = _extract_memory_tag(raw_reply)
-    return clean_reply, mem_fact, f"llm:{model or DEFAULT_LLM_MODEL}"
+    clean_reply, mem_fact, mem_synonyms = _extract_memory_tag(raw_reply)
+    return clean_reply, mem_fact, mem_synonyms, f"llm:{model or DEFAULT_LLM_MODEL}"
 
 
 class AgentHandler(BaseHTTPRequestHandler):
@@ -336,7 +352,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         # 2. Generate reply + extract language-agnostic memory fact in 1 LLM call
         with HISTORY_LOCK:
             recent_history = list(SESSION_HISTORY.get(user_id, []))
-        reply, mem_fact, llm_mode = call_llm(
+        reply, mem_fact, mem_synonyms, llm_mode = call_llm(
             user_msg, context_prompt, history=recent_history, api_key=api_key, model=model
         )
         with HISTORY_LOCK:
@@ -351,7 +367,12 @@ class AgentHandler(BaseHTTPRequestHandler):
             t1 = time.perf_counter()
             remember_res = _post_json(
                 f"{MYCELIUM_API_URL}/api/memory/remember",
-                {"content": mem_fact, "user_id": user_id, "source_tag": "agent_fact"},
+                {
+                    "content": mem_fact,
+                    "user_id": user_id,
+                    "source_tag": "agent_fact",
+                    "synonyms": mem_synonyms,
+                },
             )
             remember_ms = round((time.perf_counter() - t1) * 1000, 2)
             rem_id = remember_res.get("memory_id")
@@ -371,6 +392,7 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "bridge_hub": recall_res.get("bridge_hub", ""),
                 "remembered_id": rem_id,
                 "remembered_content": rem_content,
+                "remembered_synonyms": mem_synonyms,
                 "remember_ms": remember_ms,
             }
         )

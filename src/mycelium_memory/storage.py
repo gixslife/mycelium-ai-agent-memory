@@ -82,6 +82,13 @@ class MyceliumStorage:
             );
             CREATE INDEX IF NOT EXISTS idx_nc_node ON node_contexts(node_id);
             CREATE INDEX IF NOT EXISTS idx_nc_ctx ON node_contexts(context_id);
+
+            CREATE TABLE IF NOT EXISTS synonym_edges (
+                term_a TEXT NOT NULL,
+                term_b TEXT NOT NULL,
+                PRIMARY KEY (term_a, term_b)
+            );
+            CREATE INDEX IF NOT EXISTS idx_syn_a ON synonym_edges(term_a);
             """
         )
         # Safe migration for existing databases lacking hypha_type
@@ -423,6 +430,25 @@ class MyceliumStorage:
             "avg_conductance": round(float(avg_c), 4),
             "db_path": self.db_path,
         }
+
+    def save_synonym_group(self, terms: Iterable[str]) -> int:
+        """Persist bidirectional synonym pairs so LLM-injected synonyms survive restarts."""
+        clean = sorted({t.lower().strip() for t in terms if t and t.strip()})
+        if len(clean) < 2:
+            return 0
+        pairs = [(a, b) for i, a in enumerate(clean) for b in clean[i + 1 :]]
+        cur = self.conn.cursor()
+        cur.executemany(
+            "INSERT OR IGNORE INTO synonym_edges(term_a, term_b) VALUES (?, ?)",
+            pairs,
+        )
+        return len(pairs)
+
+    def load_synonym_edges(self) -> List[Tuple[str, str]]:
+        """Load all persisted synonym pairs from SQLite."""
+        cur = self.conn.cursor()
+        cur.execute("SELECT term_a, term_b FROM synonym_edges")
+        return [(r[0], r[1]) for r in cur.fetchall()]
 
     def commit(self) -> None:
         self.conn.commit()

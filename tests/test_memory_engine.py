@@ -79,6 +79,22 @@ class TestMyceliumMemoryEngine(unittest.TestCase):
         self.assertIsNotNone(res["memories"][1]["valid_until"])
         self.assertIn("SUPERSEDED at", res["context_prompt"])
 
+    def test_persisted_llm_injected_synonyms(self) -> None:
+        r = self.mem.remember(
+            "User tinggal di apartemen dekat stasiun Sudirman.",
+            user_id="alice",
+            synonyms=["apartemen", "hunian", "tempat tinggal", "kost", "residence"],
+        )
+        self.assertEqual(r["synonyms_added"], 5)
+        self.mem.close()
+
+        # Reopen engine to verify synonym persistence in SQLite
+        self.mem = MyceliumMemoryEngine(db_path=TEST_DB)
+        res = self.mem.recall("dimana hunian saya?", user_id="alice", top_k=2)
+        contents = [m["content"] for m in res["memories"]]
+        self.assertTrue(any("apartemen" in c.lower() for c in contents))
+        self.assertIn("~apartemen", res["matched_nodes"])
+
 
 if __name__ == "__main__":
     unittest.main()

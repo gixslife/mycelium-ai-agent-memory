@@ -266,6 +266,8 @@ class MemoryHandler(BaseHTTPRequestHandler):
         data = json.loads(raw)
 
         if self.path == "/api/memory/remember":
+            raw_syns = data.get("synonyms")
+            synonyms = [str(s) for s in raw_syns] if isinstance(raw_syns, list) else None
             with app.lock:
                 res = app.engine.remember(
                     content=str(data.get("content", "")),
@@ -273,8 +275,15 @@ class MemoryHandler(BaseHTTPRequestHandler):
                     agent_id=str(data.get("agent_id", "default")),
                     importance=float(data.get("importance", 1.0)),
                     source_tag=str(data.get("source_tag", "episodic")),
+                    synonyms=synonyms,
                 )
             self._send_json(res)
+        elif self.path == "/api/memory/synonyms":
+            raw_terms = data.get("terms")
+            terms = [str(t) for t in raw_terms] if isinstance(raw_terms, list) else []
+            with app.lock:
+                app.engine.add_synonym_group(terms, persist=True)
+            self._send_json({"ok": True, "terms_count": len(terms)})
         elif self.path == "/api/memory/recall":
             with app.lock:
                 res = app.engine.recall(

@@ -128,12 +128,13 @@ class MyceliumMemoryEngine:
         existing = self.storage.get_nodes_by_tokens(content_tokens)
 
         subword_tokens: List[str] = []
-        for t in content_tokens:
-            if t not in existing and len(t) >= 5:
-                subword_tokens.extend(extract_subwords(t, n=4))
+        if not existing:
+            for t in content_tokens:
+                if len(t) >= 5:
+                    subword_tokens.extend(extract_subwords(t, n=4))
         existing_subs = self.storage.get_nodes_by_tokens(subword_tokens)
 
-        if not existing and len(existing_subs) < 2:
+        if not existing and len(existing_subs) < 3:
             return {
                 "memories": [],
                 "context_prompt": "",
@@ -238,7 +239,9 @@ class MyceliumMemoryEngine:
             scored_memories.append((final_sc, m, gate_label))
 
         scored_memories.sort(key=lambda x: x[0], reverse=True)
-        top_results = scored_memories[:top_k]
+        # Filter out weak noise when no exact content word matched
+        min_score = 0.5 if existing else 8.0
+        top_results = [item for item in scored_memories if item[0] >= min_score][:top_k]
 
         # Biological reinforcement: recalled memories strengthen their pathways
         if reinforce_recalled and top_results:

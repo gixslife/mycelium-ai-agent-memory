@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
@@ -50,19 +51,18 @@ SESSION_HISTORY: dict[str, list[dict[str, str]]] = {}
 HISTORY_LOCK = threading.Lock()
 
 
-def _is_pure_question(text: str) -> bool:
-    low = text.lower().strip()
-    if low.endswith("?"):
-        return True
-    q_starts = ("apa ", "siapa ", "kapan ", "dimana ", "di mana ", "mengapa ", "kenapa ", "bagaimana ", "berapa ", "what ", "who ", "when ", "where ", "why ", "how ")
-    return low.startswith(q_starts) or any(
-        p in low for p in ("saya suka apa", "apa pilihan", "tadi saya pilih")
-    )
-
-
-def _compact_reply(reply: str, max_len: int = 240) -> str:
-    clean = " ".join(reply.split())
-    return clean if len(clean) <= max_len else clean[:max_len].rstrip() + "..."
+def _extract_memory_tag(raw_reply: str) -> tuple[str, str]:
+    """Extract optional <memory>...</memory> fact from LLM reply (language-agnostic)."""
+    m = re.search(r"<memory>(.*?)</memory>", raw_reply, flags=re.DOTALL | re.IGNORECASE)
+    if not m:
+        return raw_reply.strip(), ""
+    mem_fact = m.group(1).strip()
+    clean_reply = re.sub(
+        r"\s*<memory>.*?</memory>\s*", "", raw_reply, flags=re.DOTALL | re.IGNORECASE
+    ).strip()
+    if mem_fact.upper() == "NONE":
+        return clean_reply, ""
+    return clean_reply, mem_fact
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -234,20 +234,23 @@ def call_llm(
     history: list[dict[str, str]],
     api_key: str,
     model: str,
-) -> tuple[str, str]:
-    """Call OpenAI-compatible LLM, or fall back to local grounded summary if no key."""
+) -> tuple[str, str, str]:
+    """Call OpenAI-compatible LLM and return (clean_reply, extracted_memory, mode)."""
     key = api_key or DEFAULT_LLM_KEY
     if not key:
+        mem_fact = "" if user_message.strip().endswith("?") else user_message.strip()
         if context_prompt:
             return (
                 "Based on what I recall from Mycelium Memory:\n"
                 f"{context_prompt}\n\n"
-                "(Set an API key in the top bar or LLM_API_KEY env var for full LLM generation.)",
+                "(Set an API key in .env or the top bar for full LLM generation.)",
+                mem_fact,
                 "local-memory-fallback",
             )
         return (
             "Got it! I have stored that in Mycelium Memory. "
-            "(Set an API key in the top bar or LLM_API_KEY env var for full LLM generation.)",
+            "(Set an API key in .env or the top bar for full LLM generation.)",
+            mem_fact,
             "local-memory-fallback",
         )
 
@@ -255,6 +258,11 @@ def call_llm(
         "You are a helpful, concise AI assistant with long-term Mycelium Graph Memory.\n"
         "Use the recalled memories below and recent conversation history to answer accurately.\n"
         "If memories have conflicting preferences or facts, ALWAYS trust the newer timestamp/#ID.\n\n"
+        "MEMORY EXTRACTION RULE (works in any language):\n"
+        "At the very end of your response, ALWAYS append <memory>...</memory>.\n"
+        "- If the user stated a new personal fact, preference, project detail, or choice (e.g., choosing option 2 from earlier options), "
+        "write ONE concise, self-contained factual sentence inside <memory>...</memory> in the user's language.\n"
+        "- If the message is just a greeting, general knowledge question, or recall query with no new user fact, write <memory>NONE</memory>.\n\n"
         f"Recalled Memories:\n{context_prompt or '(none yet)'}"
     )
     messages = [{"role": "system", "content": sys_prompt}]
@@ -272,8 +280,9 @@ def call_llm(
         headers={"Authorization": f"Bearer {key}"},
         timeout=30,
     )
-    reply = data["choices"][0]["message"]["content"].strip()
-    return reply, f"llm:{model or DEFAULT_LLM_MODEL}"
+    raw_reply = data["choices"][0]["message"]["content"].strip()
+    clean_reply, mem_fact = _extract_memory_tag(raw_reply)
+    return clean_reply, mem_fact, f"llm:{model or DEFAULT_LLM_MODEL}"
 
 
 class AgentHandler(BaseHTTPRequestHandler):
@@ -322,10 +331,10 @@ class AgentHandler(BaseHTTPRequestHandler):
         recall_ms = round((time.perf_counter() - t0) * 1000, 2)
         context_prompt = recall_res.get("context_prompt", "")
 
-        # 2. Generate reply with LLM (grounded by recalled context + short-term history)
+        # 2. Generate reply + extract language-agnostic memory fact in 1 LLM call
         with HISTORY_LOCK:
             recent_history = list(SESSION_HISTORY.get(user_id, []))
-        reply, llm_mode = call_llm(
+        reply, mem_fact, llm_mode = call_llm(
             user_msg, context_prompt, history=recent_history, api_key=api_key, model=model
         )
         with HISTORY_LOCK:
@@ -335,22 +344,20 @@ class AgentHandler(BaseHTTPRequestHandler):
             if len(hist) > 6:
                 SESSION_HISTORY[user_id] = hist[-6:]
 
-        # 3. Smart Remember: skip pure questions unless the agent offered concrete choices/facts
-        has_numbered_list = any(f"{n}." in reply for n in (1, 2, 3))
-        if not _is_pure_question(user_msg) or has_numbered_list:
-            combined_memory = f"User: {user_msg} | Agent: {_compact_reply(reply)}"
+        # 3. Remember only if a new fact/preference/decision was extracted
+        if mem_fact:
             t1 = time.perf_counter()
             remember_res = _post_json(
                 f"{MYCELIUM_API_URL}/api/memory/remember",
-                {"content": combined_memory, "user_id": user_id, "source_tag": "agent_chat"},
+                {"content": mem_fact, "user_id": user_id, "source_tag": "agent_fact"},
             )
             remember_ms = round((time.perf_counter() - t1) * 1000, 2)
             rem_id = remember_res.get("memory_id")
-            rem_content = combined_memory
+            rem_content = mem_fact
         else:
             remember_ms = 0.0
             rem_id = None
-            rem_content = "(Skipped storing pure question)"
+            rem_content = "(No new personal fact to store)"
 
         self._send_json(
             {

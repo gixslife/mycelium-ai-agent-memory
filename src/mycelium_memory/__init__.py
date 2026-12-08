@@ -4,6 +4,7 @@ from .attention import SparseLongContextAttention
 from .engine import MyceliumMemoryEngine
 from .reasoning import MyceliumReasoner
 from .storage import MyceliumStorage
+from .synonyms import SemanticBridge
 
 __version__ = "0.1.0"
 

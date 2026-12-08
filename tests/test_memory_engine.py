@@ -60,6 +60,25 @@ class TestMyceliumMemoryEngine(unittest.TestCase):
         self.assertIn("pruned_hyphae", stats)
         self.assertGreaterEqual(stats["nodes"], 1)
 
+    def test_synonym_semantic_bridge(self) -> None:
+        self.mem.remember("Saya punya kucing persia.", user_id="alice")
+        res = self.mem.recall("hewan peliharaan berbulu saya apa?", user_id="alice", top_k=2)
+        contents = [m["content"] for m in res["memories"]]
+        self.assertTrue(any("kucing" in c.lower() for c in contents))
+        self.assertTrue(any(n.startswith("~") for n in res["matched_nodes"]))
+
+    def test_bitemporal_invalidation(self) -> None:
+        r1 = self.mem.remember("Saya suka memancing.", user_id="alice")
+        r2 = self.mem.remember("Saya sudah tidak suka memancing.", user_id="alice")
+        self.assertIn(r1["memory_id"], r2["superseded_ids"])
+
+        res = self.mem.recall("apa yang saya suka memancing?", user_id="alice", top_k=3)
+        self.assertGreaterEqual(len(res["memories"]), 2)
+        self.assertEqual(res["memories"][0]["id"], r2["memory_id"])
+        self.assertIsNone(res["memories"][0]["valid_until"])
+        self.assertIsNotNone(res["memories"][1]["valid_until"])
+        self.assertIn("SUPERSEDED at", res["context_prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

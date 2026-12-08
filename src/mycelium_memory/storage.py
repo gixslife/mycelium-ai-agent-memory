@@ -69,7 +69,9 @@ class MyceliumStorage:
                 user_id TEXT NOT NULL DEFAULT 'default',
                 agent_id TEXT NOT NULL DEFAULT 'default',
                 importance REAL NOT NULL DEFAULT 1.0,
-                created_at REAL NOT NULL DEFAULT 0.0
+                created_at REAL NOT NULL DEFAULT 0.0,
+                valid_until REAL DEFAULT NULL,
+                superseded_by INTEGER DEFAULT NULL
             );
 
             CREATE TABLE IF NOT EXISTS node_contexts (
@@ -97,6 +99,10 @@ class MyceliumStorage:
             cur.execute("ALTER TABLE contexts ADD COLUMN importance REAL NOT NULL DEFAULT 1.0")
         if "created_at" not in ctx_cols:
             cur.execute("ALTER TABLE contexts ADD COLUMN created_at REAL NOT NULL DEFAULT 0.0")
+        if "valid_until" not in ctx_cols:
+            cur.execute("ALTER TABLE contexts ADD COLUMN valid_until REAL DEFAULT NULL")
+        if "superseded_by" not in ctx_cols:
+            cur.execute("ALTER TABLE contexts ADD COLUMN superseded_by INTEGER DEFAULT NULL")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_ctx_user ON contexts(user_id, created_at DESC)")
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_hyphae_src_type ON hyphae(src_id, hypha_type, conductance DESC)"
@@ -321,7 +327,8 @@ class MyceliumStorage:
         cur = self.conn.cursor()
         cur.execute(
             f"""
-            SELECT id, text, source_tag, user_id, agent_id, importance, created_at
+            SELECT id, text, source_tag, user_id, agent_id, importance, created_at,
+                   valid_until, superseded_by
             FROM contexts WHERE id IN ({placeholders})
             """,
             list(ctx_ids),
@@ -335,9 +342,19 @@ class MyceliumStorage:
                 "agent_id": r["agent_id"],
                 "importance": r["importance"],
                 "created_at": r["created_at"],
+                "valid_until": r["valid_until"],
+                "superseded_by": r["superseded_by"],
             }
             for r in cur.fetchall()
         }
+
+    def mark_superseded(self, old_id: int, new_id: int, valid_until: float) -> None:
+        """Bi-temporal invalidation: mark an older fact as superseded without deleting history."""
+        cur = self.conn.cursor()
+        cur.execute(
+            "UPDATE contexts SET valid_until = ?, superseded_by = ? WHERE id = ? AND valid_until IS NULL",
+            (valid_until, new_id, old_id),
+        )
 
     def list_memories(self, user_id: Optional[str] = None, limit: int = 50) -> List[dict]:
         cur = self.conn.cursor()

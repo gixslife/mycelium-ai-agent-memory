@@ -21,7 +21,22 @@ from .attention import SparseLongContextAttention
 from .phase import resonance_gain, sequence_phase
 from .reasoning import MyceliumReasoner
 from .storage import MyceliumStorage
+from .synonyms import SemanticBridge
 from .tokenizer import DEFAULT_STOPWORDS, extract_subwords, tokenize
+
+_NEG_CUES = frozenset({
+    "tidak", "bukan", "nggak", "gak", "ga", "tak", "tiada",
+    "no", "not", "dont", "never", "dislike", "hate", "unlike",
+    "berhenti", "stop", "stopped", "quit",
+})
+_SHIFT_CUES = frozenset({
+    "sekarang", "ganti", "pindah", "ubah", "berubah",
+    "switched", "changed", "now", "anymore",
+})
+_GENERIC_VERBS = frozenset({
+    "suka", "like", "love", "punya", "have", "has", "adalah",
+    "is", "are", "want", "ingin", "mau", "jadi", "akan", "sudah", "telah",
+})
 
 
 class MyceliumMemoryEngine:
@@ -38,10 +53,70 @@ class MyceliumMemoryEngine:
         self.storage = MyceliumStorage(db_path)
         self.reasoner = MyceliumReasoner(self.storage)
         self.long_ctx = SparseLongContextAttention(block_size=128, top_blocks=6, max_anchors=16)
+        self.synonyms = SemanticBridge()
         self.alpha = alpha
         self.gamma = gamma
         self.prune_threshold = prune_threshold
         self.window_size = window_size
+
+    def add_synonym_group(self, terms: List[str]) -> None:
+        """Register a custom synonym/hypernym group for zero-LLM semantic bridging."""
+        self.synonyms.add_group(terms)
+
+    def _invalidate_superseded_memories(
+        self,
+        mem_id: int,
+        tokens: List[str],
+        user_id: str,
+        now: float,
+    ) -> List[int]:
+        """Mark older active memories as superseded when a negation/update contradicts them."""
+        new_toks = set(tokens)
+        has_neg = bool(new_toks & _NEG_CUES)
+        has_shift = bool(new_toks & _SHIFT_CUES)
+        if not has_neg and not has_shift:
+            return []
+
+        excluded = DEFAULT_STOPWORDS | _NEG_CUES | _SHIFT_CUES | _GENERIC_VERBS
+        new_subjects = {t for t in new_toks if t not in excluded and len(t) >= 3}
+        if not new_subjects:
+            return []
+
+        recent = self.storage.list_memories(user_id=user_id, limit=25)
+        candidate_ids = [m["id"] for m in recent if m["id"] != mem_id]
+        if not candidate_ids:
+            return []
+
+        meta_map = self.storage.get_memories_by_ids(candidate_ids)
+        new_syn_subjects = set(self.synonyms.expand(list(new_subjects), max_per_token=6))
+        new_subs = {s for t in new_subjects if len(t) >= 5 for s in extract_subwords(t, n=4)}
+
+        superseded_ids: List[int] = []
+        for cid in candidate_ids:
+            old = meta_map.get(cid)
+            if not old or old.get("valid_until") is not None:
+                continue
+            old_toks = set(tokenize(old["content"]))
+            old_has_neg = bool(old_toks & _NEG_CUES)
+            old_subjects = {t for t in old_toks if t not in excluded and len(t) >= 3}
+            if not old_subjects:
+                continue
+
+            direct_overlap = bool(new_subjects & old_subjects)
+            syn_overlap = bool(new_syn_subjects & old_subjects)
+            sub_overlap = False
+            if not direct_overlap and not syn_overlap and new_subs:
+                old_subs = {s for t in old_subjects if len(t) >= 5 for s in extract_subwords(t, n=4)}
+                sub_overlap = len(new_subs & old_subs) >= 2
+
+            if not (direct_overlap or syn_overlap or sub_overlap):
+                continue
+
+            if (has_neg != old_has_neg) or (has_shift and (direct_overlap or syn_overlap)):
+                self.storage.mark_superseded(cid, mem_id, valid_until=now)
+                superseded_ids.append(cid)
+
+        return superseded_ids
 
     def remember(
         self,
@@ -101,10 +176,21 @@ class MyceliumMemoryEngine:
             for t in set(tokens)
         ]
         self.storage.link_nodes_context_batch(ctx_links)
+        superseded_ids = self._invalidate_superseded_memories(
+            mem_id=mem_id,
+            tokens=tokens,
+            user_id=user_id,
+            now=time.time(),
+        )
         self.storage.commit()
 
         latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-        return {"memory_id": mem_id, "latency_ms": latency_ms, **self.storage.stats()}
+        return {
+            "memory_id": mem_id,
+            "superseded_ids": superseded_ids,
+            "latency_ms": latency_ms,
+            **self.storage.stats(),
+        }
 
     def recall(
         self,
@@ -126,15 +212,19 @@ class MyceliumMemoryEngine:
             content_tokens = [t for t in q_tokens if t not in DEFAULT_STOPWORDS] or q_tokens
 
         existing = self.storage.get_nodes_by_tokens(content_tokens)
+        synonym_tokens = [
+            t for t in self.synonyms.expand(content_tokens, max_per_token=5) if t not in existing
+        ]
+        existing_syns = self.storage.get_nodes_by_tokens(synonym_tokens)
 
         subword_tokens: List[str] = []
-        if not existing:
+        if not existing and not existing_syns:
             for t in content_tokens:
                 if len(t) >= 5:
                     subword_tokens.extend(extract_subwords(t, n=4))
         existing_subs = self.storage.get_nodes_by_tokens(subword_tokens)
 
-        if not existing and len(existing_subs) < 3:
+        if not existing and not existing_syns and len(existing_subs) < 3:
             return {
                 "memories": [],
                 "context_prompt": "",
@@ -156,6 +246,11 @@ class MyceliumMemoryEngine:
                 continue
             attn_w = sparse_weights.get(tok, 1.0)
             potentials[nid] += (1.5 + (1.0 / math.log1p(max(nutrients, 1.0)))) * (0.7 + 0.6 * attn_w)
+            id_to_token[nid] = tok
+        for tok, (nid, nutrients) in existing_syns.items():
+            if tok in negated_set or nid in potentials:
+                continue
+            potentials[nid] += 0.95 + (0.65 / math.log1p(max(nutrients, 1.0)))
             id_to_token[nid] = tok
         for tok, (nid, nutrients) in existing_subs.items():
             potentials[nid] += 0.6 + (0.5 / math.log1p(max(nutrients, 1.0)))
@@ -235,12 +330,13 @@ class MyceliumMemoryEngine:
             )
             age_hours = max((now - (m["created_at"] or now)) / 3600.0, 0.0)
             recency_boost = 1.0 + recency_weight * math.exp(-age_hours / 168.0)  # 7-day half-life
-            final_sc = base_sc * mult * recency_boost * max(m["importance"], 0.1)
+            validity_mult = 0.45 if m.get("valid_until") is not None else 1.0
+            final_sc = base_sc * mult * recency_boost * validity_mult * max(m["importance"], 0.1)
             scored_memories.append((final_sc, m, gate_label))
 
         scored_memories.sort(key=lambda x: x[0], reverse=True)
-        # Filter out weak noise when no exact content word matched
-        min_score = 0.5 if existing else 8.0
+        # Filter out weak noise when no exact or synonym content word matched
+        min_score = 0.5 if (existing or existing_syns) else 8.0
         top_results = [item for item in scored_memories if item[0] >= min_score][:top_k]
 
         # Biological reinforcement: recalled memories strengthen their pathways
@@ -266,6 +362,8 @@ class MyceliumMemoryEngine:
                 "source_tag": m["source_tag"],
                 "importance": m["importance"],
                 "created_at": m["created_at"],
+                "valid_until": m.get("valid_until"),
+                "superseded_by": m.get("superseded_by"),
             }
             for sc, m, _lbl in top_results
         ]
@@ -276,14 +374,22 @@ class MyceliumMemoryEngine:
                 if m["created_at"]
                 else "unknown"
             )
-            context_lines.append(f"- [#{m['id']} | {ts_str}] {m['content']}")
+            if m.get("valid_until"):
+                sup_ts = datetime.fromtimestamp(m["valid_until"]).strftime("%Y-%m-%d %H:%M")
+                context_lines.append(f"- [#{m['id']} | {ts_str} | SUPERSEDED at {sup_ts}] {m['content']}")
+            else:
+                context_lines.append(f"- [#{m['id']} | {ts_str}] {m['content']}")
         context_prompt = "\n".join(context_lines)
         logic_check = top_results[0][2] if top_results else "NO_USER_MATCH"
 
         return {
             "memories": memories_out,
             "context_prompt": context_prompt,
-            "matched_nodes": list(existing.keys()) + list(existing_subs.keys())[:4],
+            "matched_nodes": (
+                list(existing.keys())
+                + [f"~{k}" for k in existing_syns.keys()][:4]
+                + list(existing_subs.keys())[:4]
+            ),
             "bridge_hub": bridge_hub,
             "bridge_chain": bridge_chain,
             "logic_check": logic_check,

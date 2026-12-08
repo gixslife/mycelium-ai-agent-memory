@@ -27,6 +27,8 @@ Instead of paying LLM/embedding API costs on every memory write or missing multi
 - **RC Impedance & 8-Dim Phase Resonance:** High-frequency hub words are damped by destination node impedance ($\frac{1}{1 + 0.35 \ln(1 + \text{nutrients})}$), while each hypha carries a 32-byte 8-dimensional phase signature so signals resonate along contextually aligned pathways.
 - **O(N) 100k+ Token Sparse Attention:** Handles massive prompts by scanning 128-token blocks in linear time, selecting high-signal blocks, and zeroing out noise before graph activation.
 - **AND / OR / NOT Logic Gates:** Evaluates explicit logical constraints (`"Project Atlas not CORS"`) against each candidate memory colony before ranking.
+- **Zero-LLM SemanticBridge & Persisted Synonyms (`synonyms.py`):** Expands recall queries using built-in + persisted SQLite synonym/hypernym/cross-lingual groups (`SemanticBridge`) so category queries (e.g., *"hewan peliharaan"*) still recall *"kucing"*.
+- **Bi-Temporal Invalidation (`valid_until` / `superseded_by`):** Automatically marks older contradicted/updated facts as `SUPERSEDED` when preferences change—ranking active facts first while preserving full history without amnesia.
 - **Physarum Self-Reinforcement & Pruning (`consolidate`):** Recalled memories strengthen their pathways; unused pathways naturally decay and get pruned when conductance falls below threshold.
 
 ---
@@ -74,9 +76,12 @@ mycelium-ai-agent-memory/
 │   ├── attention.py      # O(N) 100k-token block-sparse attention
 │   ├── phase.py          # 8-dim phase resonance vectors
 │   ├── tokenizer.py      # Tokenizer & morphological subword extractor
+│   ├── synonyms.py       # SemanticBridge (zero-LLM synonym/hypernym expansion)
 │   └── server.py         # REST API & Web Explorer
 ├── examples/
-│   └── quickstart.py
+│   ├── quickstart.py
+│   └── agent/
+│       └── agent_server.py  # Reference LLM Agent (Recall -> LLM -> <memory>+<synonyms>)
 ├── tests/
 │   └── test_memory_engine.py
 ├── Dockerfile
@@ -116,11 +121,16 @@ Supported environment variables (`src/mycelium_memory/server.py`):
    ```bash
    curl -X POST http://127.0.0.1:8765/api/memory/remember \
      -H "Content-Type: application/json" \
-     -d '{"content": "The FastAPI backend encountered a CORS error from the React dashboard.", "user_id": "alice"}'
+     -d '{
+       "content": "The FastAPI backend encountered a CORS error from the React dashboard.",
+       "user_id": "alice",
+       "synonyms": ["fastapi", "backend", "server", "api", "cors", "error", "bug"]
+     }'
    ```
 
 3. **Additional Endpoints:**
    - `GET /api/memory/list?user_id=alice&limit=50`
+   - `POST /api/memory/synonyms` (`{"terms": ["apartemen", "hunian", "residence"]}`)
    - `POST /api/memory/consolidate` (prune weak unused hyphae)
    - `GET /api/stats`
    - Web Explorer UI: `http://127.0.0.1:8765`
@@ -150,8 +160,37 @@ Ideal when your native AI agent is built in Python and you want zero-latency emb
    # reply = llm.chat(system_context, user_message)
 
    # 3. Store new memory (zero LLM cost)
-   mem.remember(f"User: {user_message} | Agent: {reply}", user_id=user_id)
+   mem.remember(
+       f"User: {user_message} | Agent: {reply}",
+       user_id=user_id,
+       synonyms=["project", "proyek", "fastapi", "backend"],  # optional
+   )
    ```
+
+---
+
+### Option 3: Best Practice — Single-Pass LLM Memory & Synonym Injection
+
+Instead of making a second LLM call just to extract memories (like traditional memory frameworks), have your LLM **answer the user, extract a clean fact, and inject synonyms in ONE single response** (see the full working reference in [`examples/agent/agent_server.py`](examples/agent/agent_server.py)):
+
+1. **Inject `context_prompt` into your System Prompt** and instruct the LLM to append `<memory>...</memory>` + `<synonyms>...</synonyms>`:
+   ```text
+   You are a helpful AI assistant with long-term Mycelium Graph Memory.
+   If memories have conflicting facts, ALWAYS trust the newer timestamp/#ID and treat [SUPERSEDED] entries as historical.
+
+   MEMORY EXTRACTION RULE (any language):
+   At the very end of your response, ALWAYS append <memory>...</memory>.
+   - If the user stated a new personal fact, preference, project detail, or choice, write ONE concise, self-contained factual sentence inside <memory>...</memory> in the user's language.
+   - Whenever <memory> is NOT NONE, also append <synonyms>word1, word2, ...</synonyms> with 4-8 single-word synonyms, category/hypernym words, or cross-lingual equivalents (e.g., <synonyms>kucing, persia, hewan, peliharaan, pet, cat, berbulu</synonyms>).
+   - If the message is just a greeting, general question, or recall query with no new user fact, write <memory>NONE</memory>.
+
+   Recalled Memories:
+   {context_prompt}
+   ```
+2. **Parse & strip tags before showing the reply to the user:**
+   - Remove `<memory>...</memory>` and `<synonyms>...</synonyms>` from the visible chat response.
+   - If `<memory>` is not `NONE`, call `POST /api/memory/remember` (or `mem.remember(content=..., synonyms=...)`).
+   - Mycelium stores the clean fact in `contexts` and persists the `<synonyms>` group into SQLite (`synonym_edges`) so future zero-LLM `recall()` queries immediately bridge synonyms & categories across restarts.
 
 ---
 

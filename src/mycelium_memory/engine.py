@@ -112,7 +112,7 @@ class MyceliumMemoryEngine:
         user_id: str = "default",
         top_k: int = 5,
         hops: int = 3,
-        recency_weight: float = 0.25,
+        recency_weight: float = 0.5,
         reinforce_recalled: bool = True,
     ) -> dict:
         """Recall top-k relevant memories via Spreading Activation & Anastomosis."""
@@ -253,6 +253,8 @@ class MyceliumMemoryEngine:
                 self.storage.reinforce_hyphae_batch(re_edges, alpha=0.15)
                 self.storage.commit()
 
+        from datetime import datetime
+
         memories_out = [
             {
                 "id": m["id"],
@@ -264,7 +266,15 @@ class MyceliumMemoryEngine:
             }
             for sc, m, _lbl in top_results
         ]
-        context_prompt = "\n".join(f"- {m['content']}" for m in memories_out)
+        context_lines = []
+        for m in memories_out:
+            ts_str = (
+                datetime.fromtimestamp(m["created_at"]).strftime("%Y-%m-%d %H:%M")
+                if m["created_at"]
+                else "unknown"
+            )
+            context_lines.append(f"- [#{m['id']} | {ts_str}] {m['content']}")
+        context_prompt = "\n".join(context_lines)
         logic_check = top_results[0][2] if top_results else "NO_USER_MATCH"
 
         return {

@@ -45,6 +45,25 @@ DEFAULT_LLM_KEY = (
     or ""
 )
 
+# Short-term working memory per user_id (last 6 messages = 3 turns)
+SESSION_HISTORY: dict[str, list[dict[str, str]]] = {}
+HISTORY_LOCK = threading.Lock()
+
+
+def _is_pure_question(text: str) -> bool:
+    low = text.lower().strip()
+    if low.endswith("?"):
+        return True
+    q_starts = ("apa ", "siapa ", "kapan ", "dimana ", "di mana ", "mengapa ", "kenapa ", "bagaimana ", "berapa ", "what ", "who ", "when ", "where ", "why ", "how ")
+    return low.startswith(q_starts) or any(
+        p in low for p in ("saya suka apa", "apa pilihan", "tadi saya pilih")
+    )
+
+
+def _compact_reply(reply: str, max_len: int = 240) -> str:
+    clean = " ".join(reply.split())
+    return clean if len(clean) <= max_len else clean[:max_len].rstrip() + "..."
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -212,6 +231,7 @@ def _post_json(url: str, payload: dict, headers: dict | None = None, timeout: in
 def call_llm(
     user_message: str,
     context_prompt: str,
+    history: list[dict[str, str]],
     api_key: str,
     model: str,
 ) -> tuple[str, str]:
@@ -233,15 +253,17 @@ def call_llm(
 
     sys_prompt = (
         "You are a helpful, concise AI assistant with long-term Mycelium Graph Memory.\n"
-        "Use the recalled memories below when relevant to answer the user accurately.\n\n"
+        "Use the recalled memories below and recent conversation history to answer accurately.\n"
+        "If memories have conflicting preferences or facts, ALWAYS trust the newer timestamp/#ID.\n\n"
         f"Recalled Memories:\n{context_prompt or '(none yet)'}"
     )
+    messages = [{"role": "system", "content": sys_prompt}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
+
     payload = {
         "model": model or DEFAULT_LLM_MODEL,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_message},
-        ],
+        "messages": messages,
         "temperature": 0.4,
     }
     data = _post_json(
@@ -300,16 +322,35 @@ class AgentHandler(BaseHTTPRequestHandler):
         recall_ms = round((time.perf_counter() - t0) * 1000, 2)
         context_prompt = recall_res.get("context_prompt", "")
 
-        # 2. Generate reply with LLM (grounded by recalled context)
-        reply, llm_mode = call_llm(user_msg, context_prompt, api_key=api_key, model=model)
-
-        # 3. Remember the user's message into Mycelium Memory
-        t1 = time.perf_counter()
-        remember_res = _post_json(
-            f"{MYCELIUM_API_URL}/api/memory/remember",
-            {"content": user_msg, "user_id": user_id, "source_tag": "agent_chat"},
+        # 2. Generate reply with LLM (grounded by recalled context + short-term history)
+        with HISTORY_LOCK:
+            recent_history = list(SESSION_HISTORY.get(user_id, []))
+        reply, llm_mode = call_llm(
+            user_msg, context_prompt, history=recent_history, api_key=api_key, model=model
         )
-        remember_ms = round((time.perf_counter() - t1) * 1000, 2)
+        with HISTORY_LOCK:
+            hist = SESSION_HISTORY.setdefault(user_id, [])
+            hist.append({"role": "user", "content": user_msg})
+            hist.append({"role": "assistant", "content": reply})
+            if len(hist) > 6:
+                SESSION_HISTORY[user_id] = hist[-6:]
+
+        # 3. Smart Remember: skip pure questions unless the agent offered concrete choices/facts
+        has_numbered_list = any(f"{n}." in reply for n in (1, 2, 3))
+        if not _is_pure_question(user_msg) or has_numbered_list:
+            combined_memory = f"User: {user_msg} | Agent: {_compact_reply(reply)}"
+            t1 = time.perf_counter()
+            remember_res = _post_json(
+                f"{MYCELIUM_API_URL}/api/memory/remember",
+                {"content": combined_memory, "user_id": user_id, "source_tag": "agent_chat"},
+            )
+            remember_ms = round((time.perf_counter() - t1) * 1000, 2)
+            rem_id = remember_res.get("memory_id")
+            rem_content = combined_memory
+        else:
+            remember_ms = 0.0
+            rem_id = None
+            rem_content = "(Skipped storing pure question)"
 
         self._send_json(
             {
@@ -319,8 +360,8 @@ class AgentHandler(BaseHTTPRequestHandler):
                 "recalled_memories": recall_res.get("memories", []),
                 "context_prompt": context_prompt,
                 "bridge_hub": recall_res.get("bridge_hub", ""),
-                "remembered_id": remember_res.get("memory_id"),
-                "remembered_content": user_msg,
+                "remembered_id": rem_id,
+                "remembered_content": rem_content,
                 "remember_ms": remember_ms,
             }
         )
